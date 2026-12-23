@@ -25,6 +25,70 @@ const logToTerminal = async (message: string, data?: any) => {
   }
 };
 
+// FastAPI error bodies are not always `{ detail: string }`: validation
+// failures (422) return `detail` as an array of {loc, msg, type} objects,
+// and gateway/proxy failures (502/504) often return HTML or an empty body.
+// Parsing those with a bare `response.json()` throws a SyntaxError that
+// masks the real status, and `new Error(detail)` on an array/object
+// renders as "[object Object]". Normalize all of those shapes here.
+const formatErrorDetail = (detail: unknown): string | null => {
+  if (typeof detail === "string") {
+    return detail.trim() ? detail : null;
+  }
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const { loc, msg, message } = item as {
+            loc?: unknown;
+            msg?: unknown;
+            message?: unknown;
+          };
+          const text =
+            typeof msg === "string" ? msg :
+            typeof message === "string" ? message : null;
+          if (!text) return null;
+          const field = Array.isArray(loc)
+            ? loc.filter((part) => part !== "body").join(".")
+            : "";
+          return field ? `${field}: ${text}` : text;
+        }
+        return null;
+      })
+      .filter((part): part is string => Boolean(part));
+    return parts.length ? parts.join("; ") : null;
+  }
+  if (detail && typeof detail === "object") {
+    const { msg, message } = detail as { msg?: unknown; message?: unknown };
+    if (typeof msg === "string" && msg.trim()) return msg;
+    if (typeof message === "string" && message.trim()) return message;
+  }
+  return null;
+};
+
+/**
+ * Build an Error from a failed API response without assuming the body is
+ * JSON or that `detail` is a string. Falls back to the caller's message
+ * plus the HTTP status when the body carries nothing usable.
+ */
+export const parseApiError = async (
+  response: Response,
+  fallback: string
+): Promise<Error> => {
+  try {
+    const error = await response.json();
+    const detail = formatErrorDetail(error?.detail ?? error?.message);
+    if (detail) return new Error(detail);
+  } catch {
+    // Non-JSON or empty error body; fall through to the status fallback.
+  }
+  const status = response.status
+    ? ` (${response.status}${response.statusText ? ` ${response.statusText}` : ""})`
+    : "";
+  return new Error(`${fallback}${status}`);
+};
+
 // Types
 export interface TokenResponse {
   access_token: string;
@@ -138,8 +202,7 @@ export const authAPI = {
     });
 
     if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.detail || "Login failed");
+      throw await parseApiError(response, "Login failed");
     }
 
     const data: TokenResponse = await response.json();
@@ -160,8 +223,7 @@ export const authAPI = {
     });
 
     if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.detail || "Registration failed");
+      throw await parseApiError(response, "Registration failed");
     }
 
     const tokens: TokenResponse = await response.json();
@@ -189,8 +251,7 @@ export const authAPI = {
       if (response.status === 401) {
         tokenStorage.clearTokens();
       }
-      const error = await response.json();
-      throw new Error(error.detail || "Failed to get user info");
+      throw await parseApiError(response, "Failed to get user info");
     }
 
     return await response.json();
@@ -217,8 +278,7 @@ export const authAPI = {
 
     if (!response.ok) {
       tokenStorage.clearTokens();
-      const error = await response.json();
-      throw new Error(error.detail || "Token refresh failed");
+      throw await parseApiError(response, "Token refresh failed");
     }
 
     const tokens: TokenResponse = await response.json();
@@ -250,8 +310,7 @@ export const dashboardAPI = {
       if (response.status === 401) {
         tokenStorage.clearTokens();
       }
-      const error = await response.json();
-      throw new Error(error.detail || "Failed to load dashboard");
+      throw await parseApiError(response, "Failed to load dashboard");
     }
 
     return await response.json();
@@ -367,12 +426,7 @@ export const youtubeAPI = {
 
       // If response indicates an error (but not CORS/network error)
       if (!response.ok && response.status !== 0) {
-        try {
-          const error = await response.json();
-          throw new Error(error.detail || "Failed to initiate YouTube connection");
-        } catch {
-          throw new Error(`Failed to initiate YouTube connection: ${response.status} ${response.statusText}`);
-        }
+        throw await parseApiError(response, "Failed to initiate YouTube connection");
       }
     } catch (error) {
       // If it's a network/CORS error (status 0, TypeError, or fetch fails)
@@ -421,24 +475,18 @@ export const youtubeAPI = {
     logToTerminal("YouTube API - completeConnection response ok", response.ok);
 
     if (!response.ok) {
-      // Try to get error details
-      let errorDetail = "Failed to complete YouTube connection";
-      try {
-        const errorData = await response.json();
-        errorDetail = errorData.detail || errorDetail;
-        logToTerminal("YouTube API - completeConnection error data", errorData);
-      } catch {
-        // If response is not JSON, use status text
-        errorDetail = `Failed to complete YouTube connection: ${response.status} ${response.statusText}`;
-        logToTerminal("YouTube API - completeConnection non-JSON error", { status: response.status, statusText: response.statusText });
-      }
-      
+      const apiError = await parseApiError(
+        response,
+        "Failed to complete YouTube connection"
+      );
+      logToTerminal("YouTube API - completeConnection error", apiError.message);
+
       // If 404, provide more specific error message
       if (response.status === 404) {
-        throw new Error(`Backend callback endpoint not found (404). Please ensure /youtube/connect/callback is configured on the backend. ${errorDetail}`);
+        throw new Error(`Backend callback endpoint not found (404). Please ensure /youtube/connect/callback is configured on the backend. ${apiError.message}`);
       }
-      
-      throw new Error(errorDetail);
+
+      throw apiError;
     }
 
     const result = await response.json();
@@ -456,8 +504,7 @@ export const youtubeAPI = {
     });
 
     if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.detail || "Failed to list YouTube connections");
+      throw await parseApiError(response, "Failed to list YouTube connections");
     }
 
     return await response.json();
@@ -473,8 +520,7 @@ export const youtubeAPI = {
     });
 
     if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.detail || "Failed to disconnect YouTube channel");
+      throw await parseApiError(response, "Failed to disconnect YouTube channel");
     }
 
     return await response.json();
@@ -502,8 +548,7 @@ export const videosAPI = {
     });
 
     if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.detail || "Failed to list videos");
+      throw await parseApiError(response, "Failed to list videos");
     }
 
     return await response.json();
@@ -535,8 +580,7 @@ export const videosAPI = {
     });
 
     if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.detail || "Failed to upload video");
+      throw await parseApiError(response, "Failed to upload video");
     }
 
     return await response.json();
@@ -556,8 +600,7 @@ export const videosAPI = {
     });
 
     if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.detail || "Failed to subscribe to channel");
+      throw await parseApiError(response, "Failed to subscribe to channel");
     }
 
     return await response.json();
@@ -577,8 +620,7 @@ export const videosAPI = {
     });
 
     if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.detail || "Failed to unsubscribe from channel");
+      throw await parseApiError(response, "Failed to unsubscribe from channel");
     }
 
     return await response.json();
